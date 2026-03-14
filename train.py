@@ -17,11 +17,68 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from kernels import get_kernel
-cap = torch.cuda.get_device_capability()
-# varunneal's FA3 is Hopper only, use kernels-community on non-Hopper GPUs
-repo = "varunneal/flash-attention-3" if cap == (9, 0) else "kernels-community/flash-attn3"
-fa3 = get_kernel(repo).flash_attn_interface
+# ---------------------------------------------------------------------------
+# Device detection (done early so decorators can use it)
+# ---------------------------------------------------------------------------
+
+if torch.cuda.is_available():
+    _DEVICE_TYPE = "cuda"
+elif torch.backends.mps.is_available():
+    _DEVICE_TYPE = "mps"
+else:
+    _DEVICE_TYPE = "cpu"
+
+
+def _maybe_compile(**kwargs):
+    """Apply torch.compile only on CUDA; fullgraph mode requires CUDA kernels."""
+    def decorator(fn):
+        if _DEVICE_TYPE == "cuda":
+            return torch.compile(fn, **kwargs)
+        return fn
+    return decorator
+
+
+def _device_sync():
+    if _DEVICE_TYPE == "cuda":
+        torch.cuda.synchronize()
+    elif _DEVICE_TYPE == "mps":
+        torch.mps.synchronize()
+
+
+def _peak_memory_mb():
+    if _DEVICE_TYPE == "cuda":
+        return torch.cuda.max_memory_allocated() / 1024 / 1024
+    elif _DEVICE_TYPE == "mps":
+        return torch.mps.current_allocated_memory() / 1024 / 1024
+    return 0.0
+
+
+_attn_mask_cache: dict = {}
+
+def sdpa_attn(q, k, v, causal=True, window_size=(-1, 0)):
+    """SDPA-based attention replacing Flash Attention 3. q/k/v: (B, T, nh, hd)."""
+    B, T, nh, hd = q.shape
+    nkv = k.shape[2]
+    q = q.transpose(1, 2)  # (B, nh, T, hd)
+    k = k.transpose(1, 2)
+    v = v.transpose(1, 2)
+    if nkv < nh:
+        ratio = nh // nkv
+        k = k.repeat_interleave(ratio, dim=1)
+        v = v.repeat_interleave(ratio, dim=1)
+    left = window_size[0]
+    if not causal or left < 0 or left >= T:
+        y = F.scaled_dot_product_attention(q, k, v, is_causal=causal)
+    else:
+        # Sliding window causal mask — cached by (T, left) key to avoid rebuilding each step
+        cache_key = (T, left, q.device)
+        if cache_key not in _attn_mask_cache:
+            rows = torch.arange(T, device=q.device).unsqueeze(1)
+            cols = torch.arange(T, device=q.device).unsqueeze(0)
+            _attn_mask_cache[cache_key] = (cols <= rows) & (cols >= rows - left)
+        y = F.scaled_dot_product_attention(q, k, v, attn_mask=_attn_mask_cache[cache_key])
+    return y.transpose(1, 2).contiguous()  # (B, T, nh, hd)
+
 
 from prepare import MAX_SEQ_LEN, TIME_BUDGET, Tokenizer, make_dataloader, evaluate_bpb
 
@@ -90,7 +147,7 @@ class CausalSelfAttention(nn.Module):
         q, k = apply_rotary_emb(q, cos, sin), apply_rotary_emb(k, cos, sin)
         q, k = norm(q), norm(k)
 
-        y = fa3.flash_attn_func(q, k, v, causal=True, window_size=window_size)
+        y = sdpa_attn(q, k, v, causal=True, window_size=window_size)
         y = y.contiguous().view(B, T, -1)
         y = self.c_proj(y)
         return y
@@ -258,7 +315,7 @@ class GPT(nn.Module):
             group_params = [p for p in matrix_params if p.shape == shape]
             param_groups.append(dict(
                 kind='muon', params=group_params, lr=matrix_lr,
-                momentum=0.95, ns_steps=5, beta2=0.95, weight_decay=weight_decay,
+                momentum=0.95, ns_steps=5 if _DEVICE_TYPE == "cuda" else 3, beta2=0.95, weight_decay=weight_decay,
             ))
         optimizer = MuonAdamW(param_groups)
         for group in optimizer.param_groups:
@@ -302,7 +359,7 @@ polar_express_coeffs = [
     (2.3465413258596377, -1.7097828382687081, 0.42323551169305323),
 ]
 
-@torch.compile(dynamic=False, fullgraph=True)
+@_maybe_compile(dynamic=False, fullgraph=True)
 def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_t, eps_t, wd_t):
     p.mul_(1 - lr_t * wd_t)
     exp_avg.lerp_(grad, 1 - beta1_t)
@@ -313,7 +370,7 @@ def adamw_step_fused(p, grad, exp_avg, exp_avg_sq, step_t, lr_t, beta1_t, beta2_
     step_size = lr_t / bias1
     p.add_(exp_avg / denom, alpha=-step_size)
 
-@torch.compile(dynamic=False, fullgraph=True)
+@_maybe_compile(dynamic=False, fullgraph=True)
 def muon_step_fused(stacked_grads, stacked_params, momentum_buffer, second_momentum_buffer,
                     momentum_t, lr_t, wd_t, beta2_t, ns_steps, red_dim):
     # Nesterov momentum
@@ -358,17 +415,19 @@ class MuonAdamW(torch.optim.Optimizer):
 
     def __init__(self, param_groups):
         super().__init__(param_groups, defaults={})
-        # 0-D CPU tensors to avoid torch.compile recompilation when values change
-        self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_eps_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._adamw_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
-        self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device="cpu")
+        # On CUDA+compile keep scalars on CPU to avoid recompilation when values change.
+        # On MPS/CPU compile is disabled so scalars must live on the compute device.
+        _sd = "cpu" if _DEVICE_TYPE == "cuda" else _DEVICE_TYPE
+        self._adamw_step_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._adamw_lr_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._adamw_beta1_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._adamw_beta2_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._adamw_eps_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._adamw_wd_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._muon_momentum_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._muon_lr_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._muon_wd_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
+        self._muon_beta2_t = torch.tensor(0.0, dtype=torch.float32, device=_sd)
 
     def _step_adamw(self, group):
         for p in group['params']:
@@ -381,15 +440,31 @@ class MuonAdamW(torch.optim.Optimizer):
                 state['exp_avg'] = torch.zeros_like(p)
                 state['exp_avg_sq'] = torch.zeros_like(p)
             state['step'] += 1
-            self._adamw_step_t.fill_(state['step'])
-            self._adamw_lr_t.fill_(group['lr'])
-            self._adamw_beta1_t.fill_(group['betas'][0])
-            self._adamw_beta2_t.fill_(group['betas'][1])
-            self._adamw_eps_t.fill_(group['eps'])
-            self._adamw_wd_t.fill_(group['weight_decay'])
-            adamw_step_fused(p, grad, state['exp_avg'], state['exp_avg_sq'],
-                            self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
-                            self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
+            if _DEVICE_TYPE == "cuda":
+                self._adamw_step_t.fill_(state['step'])
+                self._adamw_lr_t.fill_(group['lr'])
+                self._adamw_beta1_t.fill_(group['betas'][0])
+                self._adamw_beta2_t.fill_(group['betas'][1])
+                self._adamw_eps_t.fill_(group['eps'])
+                self._adamw_wd_t.fill_(group['weight_decay'])
+                adamw_step_fused(p, grad, state['exp_avg'], state['exp_avg_sq'],
+                                self._adamw_step_t, self._adamw_lr_t, self._adamw_beta1_t,
+                                self._adamw_beta2_t, self._adamw_eps_t, self._adamw_wd_t)
+            else:
+                # Eager path: Python scalars auto-promote to param dtype (works for bf16/f32)
+                step = state['step']
+                lr = group['lr']
+                beta1, beta2 = group['betas']
+                eps = group['eps']
+                wd = group['weight_decay']
+                exp_avg, exp_avg_sq = state['exp_avg'], state['exp_avg_sq']
+                p.mul_(1 - lr * wd)
+                exp_avg.lerp_(grad, 1 - beta1)
+                exp_avg_sq.lerp_(grad.square(), 1 - beta2)
+                bias1 = 1 - beta1 ** step
+                bias2 = 1 - beta2 ** step
+                denom = (exp_avg_sq / bias2).sqrt() + eps
+                p.add_(exp_avg / denom, alpha=-(lr / bias1))
 
     def _step_muon(self, group):
         params = group['params']
@@ -407,15 +482,53 @@ class MuonAdamW(torch.optim.Optimizer):
         red_dim = -1 if shape[-2] >= shape[-1] else -2
         stacked_grads = torch.stack([p.grad for p in params])
         stacked_params = torch.stack(params)
-        self._muon_momentum_t.fill_(group["momentum"])
-        self._muon_beta2_t.fill_(group["beta2"] if group["beta2"] is not None else 0.0)
-        self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
-        self._muon_wd_t.fill_(group["weight_decay"])
-        muon_step_fused(stacked_grads, stacked_params,
-                        state["momentum_buffer"], state["second_momentum_buffer"],
-                        self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
-                        self._muon_beta2_t, group["ns_steps"], red_dim)
-        torch._foreach_copy_(params, list(stacked_params.unbind(0)))
+        if _DEVICE_TYPE == "cuda":
+            self._muon_momentum_t.fill_(group["momentum"])
+            self._muon_beta2_t.fill_(group["beta2"] if group["beta2"] is not None else 0.0)
+            self._muon_lr_t.fill_(group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5)
+            self._muon_wd_t.fill_(group["weight_decay"])
+            muon_step_fused(stacked_grads, stacked_params,
+                            state["momentum_buffer"], state["second_momentum_buffer"],
+                            self._muon_momentum_t, self._muon_lr_t, self._muon_wd_t,
+                            self._muon_beta2_t, group["ns_steps"], red_dim)
+        else:
+            # Eager path: keep everything float32 to avoid MPS dtype mixing issues
+            momentum = group["momentum"]
+            lr = group["lr"] * max(1.0, shape[-2] / shape[-1])**0.5
+            wd = group["weight_decay"]
+            beta2 = group["beta2"] if group["beta2"] is not None else 0.0
+            ns_steps = group["ns_steps"]
+            # Nesterov momentum (Python float weight → works on any device/dtype)
+            state["momentum_buffer"].lerp_(stacked_grads, 1 - momentum)
+            g = stacked_grads.lerp_(state["momentum_buffer"], momentum)
+            # Polar Express orthogonalization (float32, no bf16 cast for MPS compat)
+            X = g / (g.norm(dim=(-2, -1), keepdim=True) * 1.02 + 1e-6)
+            if g.size(-2) > g.size(-1):
+                for a, b, c in polar_express_coeffs[:ns_steps]:
+                    A = X.mT @ X
+                    B = b * A + c * (A @ A)
+                    X = a * X + X @ B
+            else:
+                for a, b, c in polar_express_coeffs[:ns_steps]:
+                    A = X @ X.mT
+                    B = b * A + c * (A @ A)
+                    X = a * X + B @ X
+            g = X
+            # NorMuon variance reduction (all float32, Python float for lerp_ weight)
+            v_mean = g.float().square().mean(dim=red_dim, keepdim=True)
+            red_dim_size = g.size(red_dim)
+            v_norm = (v_mean.sum(dim=(-2, -1), keepdim=True) * red_dim_size).sqrt()
+            state["second_momentum_buffer"].lerp_(v_mean.to(state["second_momentum_buffer"].dtype), 1 - beta2)
+            step_size = state["second_momentum_buffer"].clamp_min(1e-10).rsqrt()
+            scaled_sq_sum = (v_mean * red_dim_size) * step_size.float().square()
+            v_norm_new = scaled_sq_sum.sum(dim=(-2, -1), keepdim=True).sqrt()
+            final_scale = step_size * (v_norm / v_norm_new.clamp_min(1e-10))
+            g = (g * final_scale.to(g.dtype)).to(stacked_params.dtype)
+            # Cautious weight decay + parameter update
+            mask = (g * stacked_params) >= 0
+            stacked_params.sub_(lr * g + lr * wd * stacked_params * mask)
+        for orig_p, sp in zip(params, stacked_params.unbind(0)):
+            orig_p.data.copy_(sp)
 
     @torch.no_grad()
     def step(self):
@@ -435,7 +548,7 @@ HEAD_DIM = 128          # target head dimension for attention
 WINDOW_PATTERN = "SSSL" # sliding window pattern: L=full, S=half context
 
 # Optimization
-TOTAL_BATCH_SIZE = 2**19 # ~524K tokens per optimizer step
+TOTAL_BATCH_SIZE = 2**14 # ~16K tokens per optimizer step (tuned for M2; was 2**19 on H100)
 EMBEDDING_LR = 0.6      # learning rate for token embeddings (Adam)
 UNEMBEDDING_LR = 0.004  # learning rate for lm_head (Adam)
 MATRIX_LR = 0.04        # learning rate for matrix parameters (Muon)
@@ -447,8 +560,8 @@ WARMDOWN_RATIO = 0.5    # fraction of time budget for LR warmdown
 FINAL_LR_FRAC = 0.0     # final LR as fraction of initial
 
 # Model size
-DEPTH = 8               # number of transformer layers
-DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
+DEPTH = 8              # number of transformer layers
+DEVICE_BATCH_SIZE = 8  # per-device batch size (tuned for M2 16GB; raise if headroom allows)
 
 # ---------------------------------------------------------------------------
 # Setup: tokenizer, model, optimizer, dataloader
@@ -456,11 +569,17 @@ DEVICE_BATCH_SIZE = 128  # per-device batch size (reduce if OOM)
 
 t_start = time.time()
 torch.manual_seed(42)
-torch.cuda.manual_seed(42)
+if _DEVICE_TYPE == "cuda":
+    torch.cuda.manual_seed(42)
+elif _DEVICE_TYPE == "mps":
+    torch.mps.manual_seed(42)
 torch.set_float32_matmul_precision("high")
-device = torch.device("cuda")
-autocast_ctx = torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+device = torch.device(_DEVICE_TYPE)
+autocast_ctx = torch.amp.autocast(device_type=_DEVICE_TYPE, dtype=torch.bfloat16)
+# Peak FLOP references for MFU display
 H100_BF16_PEAK_FLOPS = 989.5e12
+M2_BF16_PEAK_FLOPS = 3.6e12   # M2 GPU (MPS); neural engine not used by PyTorch
+DEVICE_PEAK_FLOPS = H100_BF16_PEAK_FLOPS if _DEVICE_TYPE == "cuda" else M2_BF16_PEAK_FLOPS
 
 tokenizer = Tokenizer.from_directory()
 vocab_size = tokenizer.get_vocab_size()
@@ -505,7 +624,10 @@ optimizer = model.setup_optimizer(
     weight_decay=WEIGHT_DECAY,
 )
 
-model = torch.compile(model, dynamic=False)
+if _DEVICE_TYPE == "cuda":
+    model = torch.compile(model, dynamic=False)
+elif _DEVICE_TYPE == "mps":
+    model = torch.compile(model)  # MPS: no fullgraph/dynamic constraints
 
 train_loader = make_dataloader(tokenizer, DEVICE_BATCH_SIZE, MAX_SEQ_LEN, "train")
 x, y, epoch = next(train_loader)  # prefetch first batch
@@ -541,7 +663,7 @@ total_training_time = 0
 step = 0
 
 while True:
-    torch.cuda.synchronize()
+    _device_sync()
     t0 = time.time()
     for micro_step in range(grad_accum_steps):
         with autocast_ctx:
@@ -571,7 +693,7 @@ while True:
         print("FAIL")
         exit(1)
 
-    torch.cuda.synchronize()
+    _device_sync()
     t1 = time.time()
     dt = t1 - t0
 
@@ -584,7 +706,7 @@ while True:
     debiased_smooth_loss = smooth_train_loss / (1 - ema_beta**(step + 1))
     pct_done = 100 * progress
     tok_per_sec = int(TOTAL_BATCH_SIZE / dt)
-    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / H100_BF16_PEAK_FLOPS
+    mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE / dt / DEVICE_PEAK_FLOPS
     remaining = max(0, TIME_BUDGET - total_training_time)
 
     print(f"\rstep {step:05d} ({pct_done:.1f}%) | loss: {debiased_smooth_loss:.6f} | lrm: {lrm:.2f} | dt: {dt*1000:.0f}ms | tok/sec: {tok_per_sec:,} | mfu: {mfu:.1f}% | epoch: {epoch} | remaining: {remaining:.0f}s    ", end="", flush=True)
@@ -607,16 +729,17 @@ print()  # newline after \r training log
 
 total_tokens = step * TOTAL_BATCH_SIZE
 
-# Final eval
+# Final eval (cap steps on slow hardware to avoid multi-hour evaluation)
 model.eval()
+_max_eval_steps = None if _DEVICE_TYPE == "cuda" else 64
 with autocast_ctx:
-    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE)
+    val_bpb = evaluate_bpb(model, tokenizer, DEVICE_BATCH_SIZE, max_eval_steps=_max_eval_steps)
 
 # Final summary
 t_end = time.time()
 startup_time = t_start_training - t_start
-steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / H100_BF16_PEAK_FLOPS if total_training_time > 0 else 0
-peak_vram_mb = torch.cuda.max_memory_allocated() / 1024 / 1024
+steady_state_mfu = 100 * num_flops_per_token * TOTAL_BATCH_SIZE * (step - 10) / total_training_time / DEVICE_PEAK_FLOPS if total_training_time > 0 else 0
+peak_vram_mb = _peak_memory_mb()
 
 print("---")
 print(f"val_bpb:          {val_bpb:.6f}")
